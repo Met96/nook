@@ -29,7 +29,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>Nook pauses Spotify and Music when a focus session ends.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Nook shows and controls what's playing in Spotify and Music, and pauses them when a focus session ends.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Nook shows your latest downloads so you can open or drag them.</string>
 </dict></plist>
 EOF
 

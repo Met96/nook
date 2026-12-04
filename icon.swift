@@ -15,13 +15,19 @@ struct Icon: View {
                 .fill(.black)
                 .frame(width: 360, height: 96)
                 .offset(y: -364)
-            Image(systemName: "sparkle")
-                .font(.system(size: 330, weight: .regular))
-                .foregroundStyle(.white)
-                .offset(y: 10)
-            // the drain line
-            Capsule().fill(.white.opacity(0.18)).frame(width: 440, height: 14).offset(y: 270)
-            Capsule().fill(.white).frame(width: 260, height: 14).offset(y: 270)
+            // the mark: Claude-orange dots, frozen mid-twinkle (the same grid Nook shows while agents think)
+            VStack(spacing: 44) {
+                ForEach(0..<3, id: \.self) { r in
+                    HStack(spacing: 44) {
+                        ForEach(0..<3, id: \.self) { c in
+                            RoundedRectangle(cornerRadius: 34, style: .continuous)
+                                .fill(Color(red: 0.85, green: 0.47, blue: 0.34).opacity([[1, 0.35, 0.7], [0.5, 1, 0.3], [0.8, 0.45, 1]][r][c]))
+                                .frame(width: 118, height: 118)
+                        }
+                    }
+                }
+            }
+            .offset(y: 30)
         }
         .frame(width: 1024, height: 1024)
     }
@@ -38,6 +44,7 @@ MainActor.assumeIsolated {
                   let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { continue }
             let name = scale == 1 ? "icon_\(size)x\(size).png" : "icon_\(size)x\(size)@2x.png"
             try? png.write(to: dir.appendingPathComponent(name))
+            if size == 256 && scale == 2 { try? png.write(to: URL(fileURLWithPath: "docs/icon.png")) }   // README icon
         }
     }
 }
