@@ -6,6 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP=build/Nook.app
+VERSION=$(<VERSION)                                        # bump with: make version V=x.y.z
+BUILD=$(git rev-list --count HEAD 2>/dev/null || echo 0)   # build number = commit count
 rm -rf build && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "→ Compiling"
@@ -17,7 +19,7 @@ if [[ ! -f AppIcon.icns ]]; then
 fi
 cp AppIcon.icns "$APP/Contents/Resources/"
 
-cat > "$APP/Contents/Info.plist" <<'EOF'
+cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -25,7 +27,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleIdentifier</key><string>io.github.met96.nook</string>
   <key>CFBundleName</key><string>Nook</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$BUILD</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
@@ -35,7 +38,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 EOF
 
 codesign --force -s - "$APP"   # ad-hoc signature, enough to run locally
-echo "✓ Built $APP"
+echo "✓ Built $APP $VERSION ($BUILD)"
 
 [[ "${1:-}" == "--no-install" ]] && exit 0
 

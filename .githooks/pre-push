@@ -1,0 +1,3 @@
+#!/bin/sh
+# Blocks the push unless the release build compiles and the self-test passes.
+make -s build >/dev/null && make -s test

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Blocks the commit if the self-test fails or a secret is staged. Skip once with --no-verify.
+exec make -s precommit

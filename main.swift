@@ -464,8 +464,7 @@ func scanOtherAgents() -> [AgentSession] {
         let name = procName(pid)
         let tool: String?
         if let k = known[pid], k.name == name { tool = k.tool } else {   // new pid, or a reused one
-            let args = interpreters.contains(name) ? procArgs(pid) : ""
-            tool = otherAgents.first { $0.names.contains(name) || (!args.isEmpty && $0.script.contains(where: args.contains)) }?.tool
+            tool = matchAgent(name: name, args: interpreters.contains(name) ? procArgs(pid) : "")
         }
         stillKnown[pid] = (name, tool)
         guard let tool, let cpu = procCPU(pid) else { continue }
@@ -475,6 +474,11 @@ func scanOtherAgents() -> [AgentSession] {
     }
     lastCPU = seen; known = stillKnown
     return found
+}
+
+/// Which whitelisted agent a process is: by its name, or, for node/python, by the script in its argv.
+func matchAgent(name: String, args: String) -> String? {
+    otherAgents.first { $0.names.contains(name) || (!args.isEmpty && $0.script.contains(where: args.contains)) }?.tool
 }
 
 func sortAgents(_ a: [AgentSession]) -> [AgentSession] {
@@ -1710,7 +1714,7 @@ struct NotchView: View {
                 .contentTransition(.opacity)
             Button { NSApp.terminate(nil) } label: { Image(systemName: "power").frame(width: 24, height: 24) }
                 .buttonStyle(Press(kind: .dim))
-                .accessibilityLabel("Quit Nook").help("Quit")
+                .accessibilityLabel("Quit Nook").help("Quit Nook \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")")
         }
     }
 
@@ -1772,6 +1776,9 @@ struct NotchView: View {
         }
     }
 
+    // same rounded square as a dot (radius = 0.3 x side), so the closed notch reads as one wide dot
+    var corner: CGFloat { m.expanded ? 16 : (notchHeight * 0.3).rounded() }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Group { if m.expanded { tabs } else { status } }
@@ -1785,7 +1792,7 @@ struct NotchView: View {
         }
         .padding(.horizontal, 18).padding(.bottom, m.expanded ? 16 : 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(.black, in: UnevenRoundedRectangle(bottomLeadingRadius: 22, bottomTrailingRadius: 22, style: .continuous))
+        .background(.black, in: UnevenRoundedRectangle(bottomLeadingRadius: corner, bottomTrailingRadius: corner))
         .overlay(alignment: .bottom) {   // collapsed: the whole countdown is one hairline
             if m.timerActive && !m.expanded {
                 Ticking(tick: m.clockTick) { DotBar(value: m.progress, tint: Tone.amber, dot: 2) }.opacity(m.running ? 1 : 0.4)
@@ -1851,6 +1858,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                               width: size.width, height: size.height), display: true, animate: true)
     }
 }
+
+// `Nook --selftest`: checks the pure logic and exits non-zero on failure (run by `make test` and the git hooks).
+if CommandLine.arguments.dropFirst().first == "--selftest" { MainActor.assumeIsolated {
+    var failed = 0
+    func check(_ ok: Bool, _ what: String) { if !ok { failed += 1; print("✕ \(what)") } }
+    // formatting
+    check(clock(0) == "0:00" && clock(65) == "1:05" && clock(3725) == "1:02:05" && clock(-3) == "0:00", "clock")
+    check(short(999) == "999" && short(12_400) == "12K" && short(3_400_000) == "3.4M" && short(2_000_000_000) == "2.0B", "short")
+    check(ago(Date()) == "0m" && ago(Date(timeIntervalSinceNow: -7200)) == "2h" && ago(Date(timeIntervalSinceNow: -3 * 86400)) == "3d", "ago")
+    check(pct(0.456) == "46%", "pct")
+    // dot font: every glyph is 7 even rows of dots (digits 5 wide, punctuation 1)
+    check(DotText.glyphs.values.allSatisfy { g in g.count == 7 && g.allSatisfy { $0.count == g[0].count && $0.allSatisfy("01".contains) } }, "glyph shapes")
+    check("0123456789".allSatisfy { DotText.glyphs[$0]![0].count == 5 }, "digit width")
+    check("0123456789:".allSatisfy { DotText.glyphs[$0] != nil }, "glyph coverage")
+    // agent whitelist
+    check(matchAgent(name: "codex", args: "") == "Codex", "codex by name")
+    check(matchAgent(name: "node", args: "node /opt/homebrew/bin/gemini") == "Gemini", "gemini via node")
+    check(matchAgent(name: "node", args: "node /x/node_modules/@openai/codex/bin/codex.js") == "Codex", "codex via node")
+    check(matchAgent(name: "copilot-helper", args: "") == nil, "lookalike name rejected")
+    check(matchAgent(name: "node", args: "node /Applications/Teams.app/server.js") == nil, "unrelated node rejected")
+    // agents: what needs you first, then working, then idle (newest first)
+    let s = sortAgents([AgentSession(pid: 1, status: "idle", statusUpdatedAt: 1), AgentSession(pid: 2, status: "busy"),
+                        AgentSession(pid: 3, status: "waiting"), AgentSession(pid: 4, status: "idle", statusUpdatedAt: 2)])
+    check(s.map(\.pid) == [3, 2, 4, 1], "sortAgents order")
+    let m = Model()
+    m.sessions = [AgentSession(pid: 1, status: "busy"), AgentSession(pid: 2, status: "idle", tool: "Gemini")]
+    let dots = m.agentDots(3)
+    check(dots.count == 9 && dots.filter { $0.mode == .thinking }.count == 5 && dots.filter { $0.mode == .idle }.count == 4, "agentDots share")
+    check(m.working == 1 && m.idle == 1 && m.waiting == 0, "agent counts")
+    m.sessions = []
+    check(m.agentDots(3).allSatisfy { $0.mode == .off }, "agentDots empty")
+    // album accent: grey covers fall back to white
+    let grey = NSImage(size: .init(width: 8, height: 8), flipped: false) { NSColor.gray.setFill(); $0.fill(); return true }
+    check(accentColor(grey) == .white, "grey accent → white")
+    print(failed == 0 ? "✓ selftest passed" : "✕ \(failed) check(s) failed")
+    exit(failed == 0 ? 0 : 1)
+}}
 
 // `Nook --snapshot <dir>`: render collapsed + every tab to PNG for design review.
 if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "--snapshot" { MainActor.assumeIsolated {

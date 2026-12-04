@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Your agents, in the notch.</b><br>
-  A quiet companion that lives in your MacBook notch and keeps an eye on Claude Code,<br>
+  A quiet companion that lives in your MacBook notch and keeps an eye on Claude Code (and Codex, Gemini & co.),<br>
   your pull requests, your focus, your music and your Mac, so you don't have to.
 </p>
 
@@ -14,6 +14,7 @@
   <img alt="macOS 15+" src="https://img.shields.io/badge/macOS-15%2B-black?logo=apple">
   <img alt="Swift" src="https://img.shields.io/badge/Swift-single%20file-black?logo=swift">
   <img alt="0.2% CPU" src="https://img.shields.io/badge/idle-0.2%25%20CPU-black">
+  <img alt="Version" src="https://img.shields.io/badge/version-2.0.0-black">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-black">
   <a href="https://buymeacoffee.com/mattiamarescotti"><img alt="Buy Me a Coffee" src="https://img.shields.io/badge/Buy%20me%20a%20coffee-support-black?logo=buymeacoffee"></a>
 </p>
@@ -43,16 +44,32 @@ Nook puts all of it where your eyes already are, in the notch, and stays out of 
 
 ## The dots
 
-A small square of Claude-orange dots tells you how your agents are doing at a glance:
+Everything in Nook is drawn with one shape: a small rounded-square dot. The agents square, the equalizer, the timer digits, the ruler, the progress bars, the album art, even the closed notch's corners. Same size, same spacing, same corner, everywhere.
+
+A 3×3 square of dots tells you how your agents are doing at a glance. The dots are shared out between the agents running right now, each in its AI's colour:
 
 | | |
 |---|---|
-| **Thinking** | The dots twinkle while any agent is working |
-| **Needs you** | Steady orange, plus a ✋ count, when an agent is waiting on a permission or an answer |
+| **Thinking** | The dots twinkle while an agent is working |
+| **Needs you** | Steady dots, plus a ✋ count, when an agent is waiting on a permission or an answer |
 | **Idle** | Dim dots, plus a 💤 count, when everything is done |
-| **Asleep** | Faded, when no Claude Code session is open |
+| **Asleep** | Faded, when no agent is open |
 
 When a focus session ends, Nook opens the notch and chimes until you dismiss it.
+
+### Supported agents
+
+| Agent | Dot | Detected by | States |
+|---|---|---|---|
+| [Claude Code](https://claude.com/claude-code) | 🟠 orange | its session records in `~/.claude/sessions` | working, needs you, idle |
+| [Codex CLI](https://github.com/openai/codex) | ⚪ white | the `codex` process | working, idle |
+| [Gemini CLI](https://github.com/google-gemini/gemini-cli) | 🔵 blue | the `gemini` process | working, idle |
+| [GitHub Copilot CLI](https://github.com/github/copilot-cli) | 🟣 purple | the `copilot` process | working, idle |
+| [Cursor CLI](https://cursor.com/cli) | 🩵 cyan | the `cursor-agent` process | working, idle |
+| [OpenCode](https://opencode.ai) | 🟡 yellow | the `opencode` process | working, idle |
+| [Aider](https://aider.chat) | 🟢 green | the `aider` process | working, idle |
+
+Only Claude Code tells Nook when it's waiting for you. For the others, Nook looks at CPU: an agent that used more than 1% since the last check is working, otherwise it's idle (so one waiting on a permission reads as idle). Nook only checks process names and arguments. It never reads what the agents are doing.
 
 ## What's inside
 
@@ -64,7 +81,7 @@ Hover the notch to open it, then pick a tab. Move the pointer away to close it. 
     <td width="50%"><img src="docs/github.png" alt="Pull requests tab"></td>
   </tr>
   <tr>
-    <td><b>✦ Agents</b><br>Every open Claude Code session by folder, sorted so the one that needs you comes first. Session (5 h) and weekly limits with time to reset. Tokens used today and over 30 days, and your top model.</td>
+    <td><b>✦ Agents</b><br>Every open agent by folder, tagged with its AI, sorted so the one that needs you comes first. Session (5 h) and weekly limits with time to reset. Tokens used today and over 30 days, and your top model.</td>
     <td><b>Pull requests</b><br>Cards for <i>To review</i> and <i>Yours</i>, with diff size and CI (✓ passing, ◌ running, ✕ failing, with an outline). On a PR to review, <b>✦ Review</b> opens Claude Code with <code>/ponytail:ponytail-review</code> on it, and <b>✓</b> approves it with two clicks.</td>
   </tr>
   <tr>
@@ -72,7 +89,7 @@ Hover the notch to open it, then pick a tab. Move the pointer away to close it. 
     <td><img src="docs/pomodoro.png" alt="Focus tab: pomodoro"></td>
   </tr>
   <tr>
-    <td><b>Timer</b><br>Drag across a 1–60 minute ruler. Each minute gives a light tap on Force Touch trackpads and a quiet tick. Closed, the countdown is an amber hairline draining into the notch.</td>
+    <td><b>Timer</b><br>Big dot-matrix digits. Drag across a 1–60 minute ruler made of dots. Each minute gives a light tap on Force Touch trackpads and a quiet tick. Closed, a dot square drains with the time left, and an amber line of dots runs under the notch.</td>
     <td><b>Pomodoro &amp; Stopwatch</b><br>Set the focus length on the same ruler. Breaks are 5 min (15 after every 4th round) and turn mint. When focus ends, Spotify, Music and YouTube pause and a chime plays. The end of a break is just a soft ping.</td>
   </tr>
   <tr>
@@ -80,7 +97,7 @@ Hover the notch to open it, then pick a tab. Move the pointer away to close it. 
     <td><img src="docs/system.png" alt="System tab"></td>
   </tr>
   <tr>
-    <td><b>Now Playing</b><br>Spotify or Apple Music with artwork that tints the panel, seekable progress, previous / play / next. System volume and sound output (speakers, AirPods, AirPlay) are on the same screen. Closed, a small equalizer moves while music plays.</td>
+    <td><b>Now Playing</b><br>Spotify or Apple Music, with the artwork redrawn as a 20×20 grid of dots and a dot equalizer in the cover's brightest colour, seekable progress, previous / play / next. System volume and sound output (speakers, AirPods, AirPlay) are on the same screen. Closed, the same 3×3 dot equalizer moves while music plays.</td>
     <td><b>System</b><br>CPU, GPU, memory and network as live dot-matrix graphs, plus battery and free disk space. The numbers roll into place as they change.</td>
   </tr>
   <tr>
@@ -139,11 +156,12 @@ You can change them anytime in **System Settings → Privacy & Security**.
 
 ## Light on battery
 
-Nook uses about **0.2% CPU**, even while agents are thinking and music is playing, so it won't show up under "Using Significant Energy".
+Closed, Nook uses about **0.2% CPU**, even while agents are thinking and music is playing, so it won't show up under "Using Significant Energy". Open, most tabs stay under 1%. The System tab is the exception at about 7–10% while it's on screen, because the rolling numbers are blurred on the CPU.
 
 - **Animations run in the window server.** The dots and the equalizer are Core Animation layers, so macOS animates them while Nook itself stays asleep.
 - **Only the open tab refreshes.** System stats, the player and Downloads update only while their tab is on screen. When the notch is closed, Nook only checks every 5 s whether music is playing, and only if Spotify or Music is open.
 - **Token stats are incremental.** Claude Code logs only grow, so Nook reads just the new lines. The first scan after launch reads 30 days once, which is a short spike.
+- **Other agents are checked once.** A process's name never changes, so Nook only identifies each new process once; after that a check is a list of PIDs.
 - **Few wake-ups.** Agents every 3 s, PRs and limits every 5 min, with timer slack so macOS can batch them.
 
 ## Privacy
@@ -159,24 +177,25 @@ No analytics, no servers, no accounts.
 ## Good to know
 
 - **Limits use an undocumented endpoint** (the one Claude Code's `/usage` uses). If Anthropic changes it, limits show `–` until Nook is updated. Everything else keeps working.
-- **Agent states come from Claude Code itself.** It records each running session's status (`busy`, `waiting`, `idle`) in `~/.claude/sessions/`. That file is undocumented too; if it changes, agents read 0 until Nook is updated.
+- **Claude Code states come from Claude Code itself.** It records each running session's status (`busy`, `waiting`, `idle`) in `~/.claude/sessions/`. That file is undocumented too; if it changes, agents read 0 until Nook is updated.
 - **Now Playing covers Spotify and Apple Music only.** Since macOS 15.4, apps can't read what a browser is playing. Pausing YouTube when focus ends still works through macOS's private MediaRemote framework, when Apple allows it.
 - **No notch?** Nook sits at the top center of your main screen instead.
 
 ## Develop
 
-Everything is in one file, `main.swift`. After editing:
+Everything is in one file, `main.swift`. Run `make hooks` once after cloning, then:
 
-```sh
-./build.sh
-```
+| Command | What it does |
+|---|---|
+| `make install` | Build, install to `/Applications` and launch (same as `./build.sh`) |
+| `make build` | Build `build/Nook.app` only |
+| `make test` | Compile and run the self-test (`Nook --selftest`): formatting, dot font, agent matching and sorting, album colour |
+| `make precommit` | The self-test plus a scan of staged changes for API keys and tokens |
+| `make snapshot` | Render every tab with sample data into `docs/` |
+| `make hooks` | Run `precommit` on every commit and build + test on every push |
+| `make version V=2.1.0` | Set the version |
 
-Render every tab to PNG with sample data, without launching the app:
-
-```sh
-./build.sh --no-install
-build/Nook.app/Contents/MacOS/Nook --snapshot docs
-```
+**Versioning:** the version lives in `VERSION` ([semver](https://semver.org)) and goes into the app's Info.plist at build time; the build number is the commit count. Hover the power button to see which version you're running. To release: `make version V=x.y.z`, commit, then `git tag vx.y.z && git push --tags`.
 
 To change the icon, edit `icon.swift`, delete `AppIcon.icns` and rebuild.
 
