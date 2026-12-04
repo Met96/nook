@@ -490,6 +490,16 @@ enum Tab: String, CaseIterable {
 }
 enum FocusMode: String, CaseIterable { case timer = "Timer", pomodoro = "Pomodoro", stopwatch = "Stopwatch" }
 
+/// Per-second signal for the clock views (see `Model.pomo`).
+final class Tick: ObservableObject {}
+
+/// Re-renders only its content when the clock ticks.
+struct Ticking<Content: View>: View {
+    @ObservedObject var tick: Tick
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
+}
+
 final class Model: ObservableObject {
     @Published var sessions: [AgentSession] = []
     var agents: Int { sessions.count }
@@ -517,7 +527,10 @@ final class Model: ObservableObject {
     }
     @Published var focusMode = FocusMode.timer
     @Published var minutes = 25                // the ruler
-    @Published var pomo = 25 * 60
+    /// The countdown ticks every second. It doesn't publish on the model (that re-rendered and re-laid-out the whole
+    /// panel each second); only the views that show the time listen to `clockTick`.
+    var pomo = 25 * 60 { didSet { clockTick.objectWillChange.send() } }
+    let clockTick = Tick()
     @Published var length = 25 * 60
     @Published var running = false
     @Published var cycle = false               // countdown belongs to Pomodoro
@@ -590,7 +603,7 @@ final class Model: ObservableObject {
     func tick() {
         ticks += 1
         if running { pomo -= 1; if pomo <= 0 { finish() } }
-        if swStart != nil { objectWillChange.send() }
+        if swStart != nil { clockTick.objectWillChange.send() }
         switch expanded ? tab : nil {
         case .system?: if ticks % 2 == 0 { sampleSystem() }
         case .music?:   // each AppleScript poll costs ~100 ms of CPU: ask every 5 s and move the progress dots locally between
@@ -1312,6 +1325,7 @@ struct Segment: View {
 
 struct FocusView: View {
     @ObservedObject var m: Model
+    @ObservedObject var tick: Tick   // this tab shows the clock: redraw it, not the whole panel
 
     var primaryTitle: String {
         if m.focusMode == .stopwatch { return m.swStart != nil ? "Pause" : m.swBase > 0 ? "Resume" : "Start" }
@@ -1631,15 +1645,19 @@ struct NotchView: View {
                     Label("Done", systemImage: "checkmark")
                 } else if m.timerActive {   // the square empties as time runs out
                     let tint = m.cycle && m.onBreak ? Tone.mint : Tone.amber
-                    HStack(spacing: 5) {
-                        DotGrid(cells: (0..<9).map { .init(color: tint, mode: $0 < Int((m.progress * 9).rounded(.up)) ? .waiting : .off) })
-                        Text(m.pomoText).monospacedDigit().foregroundStyle(tint)
+                    Ticking(tick: m.clockTick) {
+                        HStack(spacing: 5) {
+                            DotGrid(cells: (0..<9).map { .init(color: tint, mode: $0 < Int((m.progress * 9).rounded(.up)) ? .waiting : .off) })
+                            Text(m.pomoText).monospacedDigit().foregroundStyle(tint)
+                        }
                     }
                     .opacity(m.running ? 1 : 0.55)
                 } else if m.swStart != nil {
-                    HStack(spacing: 5) {
-                        DotGrid(mode: .thinking, color: Tone.amber)
-                        Text(clock(m.swElapsed())).monospacedDigit().foregroundStyle(Tone.amber)
+                    Ticking(tick: m.clockTick) {
+                        HStack(spacing: 5) {
+                            DotGrid(mode: .thinking, color: Tone.amber)
+                            Text(clock(m.swElapsed())).monospacedDigit().foregroundStyle(Tone.amber)
+                        }
                     }
                 } else if m.track?.playing == true {
                     DotEqualizer(color: m.accent)
@@ -1734,7 +1752,7 @@ struct NotchView: View {
                 }
             }
         case .github: GitHubView(m: m)
-        case .focus: FocusView(m: m)
+        case .focus: FocusView(m: m, tick: m.clockTick)
         case .music: MusicView(m: m)
         case .system: SystemView(m: m)
         case .files: FilesView(m: m)
@@ -1757,7 +1775,7 @@ struct NotchView: View {
         .background(.black, in: UnevenRoundedRectangle(bottomLeadingRadius: 22, bottomTrailingRadius: 22, style: .continuous))
         .overlay(alignment: .bottom) {   // collapsed: the whole countdown is one hairline
             if m.timerActive && !m.expanded {
-                DotBar(value: m.progress, tint: Tone.amber, dot: 2).opacity(m.running ? 1 : 0.4)
+                Ticking(tick: m.clockTick) { DotBar(value: m.progress, tint: Tone.amber, dot: 2) }.opacity(m.running ? 1 : 0.4)
                     .padding(.horizontal, 20).padding(.bottom, 4)
                     .transition(.opacity)
             }
