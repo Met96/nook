@@ -490,6 +490,12 @@ enum Tab: String, CaseIterable {
 }
 enum FocusMode: String, CaseIterable { case timer = "Timer", pomodoro = "Pomodoro", stopwatch = "Stopwatch" }
 
+final class SystemSamples: ObservableObject {
+    typealias History = (cpu: [Double], gpu: [Double], mem: [Double], down: [Double])
+    @Published var stats = SysStats()
+    @Published var hist: History = ([], [], [], [])
+}
+
 /// Per-second signal for the clock views (see `Model.pomo`).
 final class Tick: ObservableObject {}
 
@@ -550,9 +556,12 @@ final class Model: ObservableObject {
     @Published var output: AudioDeviceID = 0
     @Published var volume: Float?
 
-    @Published var sys = SysStats()
+    /// System stats live in their own object: only the System tab watches them, so a sample (and its rolling digits)
+    /// redraws that tab, not the whole panel (publishing them here cost 13–23% CPU while the tab was open).
+    let system = SystemSamples()
+    var sys: SysStats { get { system.stats } set { system.stats = newValue } }
     /// Last samples (oldest first, 0…1 except `down` in bytes/s) for the dot graphs. Only filled while System is open.
-    @Published var hist = (cpu: [Double](), gpu: [Double](), mem: [Double](), down: [Double]())
+    var hist: SystemSamples.History { get { system.hist } set { system.hist = newValue } }
     static let histLen = 24
     private var prevCPU: (busy: UInt64, total: UInt64)?
     private var prevNet: (rx: UInt64, tx: UInt64, at: Date)?
@@ -605,7 +614,7 @@ final class Model: ObservableObject {
         if running { pomo -= 1; if pomo <= 0 { finish() } }
         if swStart != nil { clockTick.objectWillChange.send() }
         switch expanded ? tab : nil {
-        case .system?: if ticks % 2 == 0 { sampleSystem() }
+        case .system?: if ticks % 3 == 0 { sampleSystem() }   // every 3 s: each sample's digit roll costs CPU while it plays
         case .music?:   // each AppleScript poll costs ~100 ms of CPU: ask every 5 s and move the progress dots locally between
             if ticks % 5 == 0 { pollMedia() } else if let t = track, t.playing { track?.position = min(t.duration, t.position + 1) }
             if ticks % 3 == 0 { readAudio() }
@@ -658,6 +667,8 @@ final class Model: ObservableObject {
         }
         done = false
     }
+
+    func startBench() { focusMode = .timer; setMinutes(25); running = true }
 
     func reset() {
         if focusMode == .stopwatch { swStart = nil; swBase = 0; return }
@@ -762,7 +773,8 @@ final class Model: ObservableObject {
         var h = hist
         let push = { (a: inout [Double], v: Double) in a.append(v); if a.count > Self.histLen { a.removeFirst() } }
         push(&h.cpu, s.cpu); push(&h.gpu, s.gpu ?? 0); push(&h.mem, Double(s.memUsed) / Double(SysStats.memTotal)); push(&h.down, s.down)
-        withAnimation(.smooth(duration: 0.6)) { sys = s; hist = h }   // digits roll (blurred) as they change
+        system.hist = h   // graphs step without animation
+        withAnimation(.smooth(duration: 0.25)) { system.stats = s }   // digits roll (blurred) as they change
     }
 
     func loadDownloads() {
@@ -1554,6 +1566,7 @@ struct Tile: View {
         Card(title: title, icon: icon, trailing: sub) {
             Text(value).font(.system(size: 24, weight: .medium).monospacedDigit())
                 .lineLimit(1).minimumScaleFactor(0.6).contentTransition(.numericText())
+                .drawingGroup()   // the roll's blur renders on the GPU (on the CPU it cost ~20% while this tab was open)
             Spacer(minLength: 0)
             if let graph { DotGraph(values: graph, fade: fade) }
         }
@@ -1562,9 +1575,9 @@ struct Tile: View {
 }
 
 struct SystemView: View {
-    @ObservedObject var m: Model
+    @ObservedObject var m: SystemSamples
     var body: some View {
-        let s = m.sys, h = m.hist
+        let s = m.stats, h = m.hist
         let rate = { (v: Double) in bytes(Int64(v)) + "/s" }
         let netScale = max(h.down.max() ?? 0, 100_000)   // the graph scales to the busiest recent second, at least 100 KB/s
         VStack(spacing: 10) {
@@ -1754,7 +1767,7 @@ struct NotchView: View {
         case .github: GitHubView(m: m)
         case .focus: FocusView(m: m, tick: m.clockTick)
         case .music: MusicView(m: m)
-        case .system: SystemView(m: m)
+        case .system: SystemView(m: m.system)
         case .files: FilesView(m: m)
         }
     }
@@ -1812,6 +1825,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { if let self, !self.model.expanded { self.resize(false) } }
         }
         model.start()
+        // `Nook --bench <tab>`: open on a tab with the timer running, off-screen, to measure CPU repeatably.
+        if let i = CommandLine.arguments.firstIndex(of: "--bench"), i + 1 < CommandLine.arguments.count, let tab = Tab(rawValue: CommandLine.arguments[i + 1]) {
+            model.tab = tab; model.expanded = true; model.startBench()
+            resize(true); panel.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+        }
     }
 
     // Resizing the window fires spurious hover exits; trust the real mouse position instead.
