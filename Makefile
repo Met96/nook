@@ -1,5 +1,5 @@
 # Nook dev commands. Run `make hooks` once after cloning.
-.PHONY: build install test precommit snapshot hooks version
+.PHONY: build install test precommit snapshot hooks version dmg release
 
 build:      ## compile build/Nook.app (no install)
 	./build.sh --no-install
@@ -24,4 +24,17 @@ hooks:      ## run precommit on every commit and build + test on every push
 
 version:    ## set the version: make version V=2.1.0
 	@[ -n "$(V)" ] || (echo "usage: make version V=x.y.z" && false)
-	@echo "$(V)" > VERSION && echo "✓ VERSION = $(V), then commit and: git tag v$(V)"
+	@echo "$(V)" > VERSION && echo "✓ VERSION = $(V), then commit and: make release"
+
+dmg:        ## build build/Nook.dmg, the drag-to-Applications installer
+	./build.sh --no-install
+	@mkdir -p build/dmg && cp -R build/Nook.app build/dmg/ && ln -sfn /Applications build/dmg/Applications
+	@# diskutil image is macOS 26+; hdiutil create is deprecated there and fails with "resource busy"
+	@diskutil image create from --format UDZO --volumeName Nook build/dmg build/Nook.dmg 2>/dev/null \
+	  || hdiutil create -volname Nook -srcfolder build/dmg -ov -format UDZO build/Nook.dmg
+	@echo "✓ build/Nook.dmg"
+
+release: dmg ## tag v$(VERSION), push the tag and publish build/Nook.dmg as a GitHub release
+	@git diff --quiet HEAD || (echo "✕ commit your changes first" && false)
+	git tag v$$(cat VERSION) && git push origin v$$(cat VERSION)
+	gh release create v$$(cat VERSION) build/Nook.dmg --title "Nook $$(cat VERSION)" --generate-notes

@@ -124,51 +124,191 @@ func fetchLimits() -> Usage? {
 /// Serial queue for all background work, so scans never overlap and the cache below needs no lock.
 let work = DispatchQueue(label: "nook.work", qos: .utility)
 
-struct TokenEntry { let id: String?, ts: Date, n: Int, model: String? }
-/// Per log file: bytes already parsed + what they contained. Logs are append-only, so each scan reads only the tail.
-private var tokenCache: [URL: (offset: UInt64, entries: [TokenEntry])] = [:]
+let home = FileManager.default.homeDirectoryForCurrentUser
+let tokenSources = [("Claude", ".claude/projects"), ("Codex", ".codex/sessions"), ("Gemini", ".gemini/tmp")]
+    .map { ($0.0, home.appendingPathComponent($0.1)) }
 
-func scanTokens() -> (today: Int, month: Int, top: String) {
-    let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
-    let cutoff = Date().addingTimeInterval(-30 * 86400), dayStart = Calendar.current.startOfDay(for: Date())
-    let keys = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
-    let usageMark = Data("\"usage\"".utf8)
-    var live = Set<URL>()
-    for case let url as URL in FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) ?? .init()
-    where url.pathExtension == "jsonl" {
-        guard let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-              let mod = v.contentModificationDate, mod > cutoff, let size = v.fileSize.map(UInt64.init) else { continue }
-        live.insert(url)
-        var c = tokenCache[url] ?? (0, [])
-        if size < c.offset { c = (0, []) }   // truncated/rewritten: start over
-        if size > c.offset, let h = try? FileHandle(forReadingFrom: url) {
-            try? h.seek(toOffset: c.offset)
-            let data = (try? h.readToEnd()) ?? Data(); try? h.close()
-            if let nl = data.lastIndex(of: 10) {   // only complete lines; a half-written one is read next time
-                c.offset += UInt64(nl - data.startIndex + 1)
-                for line in data[..<nl].split(separator: 10) where line.range(of: usageMark) != nil {
-                    guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                          let msg = o["message"] as? [String: Any], let u = msg["usage"] as? [String: Any],
-                          let ts = parseDate(o["timestamp"] as? String) else { continue }
-                    c.entries.append(.init(id: msg["id"] as? String, ts: ts, n: keys.reduce(0) { $0 + ((u[$1] as? Int) ?? 0) },
-                                           model: (msg["model"] as? String).flatMap { $0.hasPrefix("<") ? nil : $0 }))
-                }
+struct TokenEntry { let id: String?, ts: Date, n: Int, model: String?, tool: String }
+struct TokenStats: Equatable { var today = 0, month = 0, top = "–", byTool: [String: Int] = [:] }
+
+/// What a session log has told us so far. Logs are append-only, so each look reads only the new tail.
+struct LogState {
+    var offset: UInt64 = 0
+    var entries: [TokenEntry] = []
+    var cwd: String?            // Codex writes it in its first line
+    var open = Set<String>()    // tool calls the agent asked for that haven't run yet: approval pending, or still running
+}
+private var logs: [URL: LogState] = [:]   // only touched on `work`
+
+/// Lines worth parsing, per agent: a cheap byte search before the JSON parse.
+private let logMarks: [String: [Data]] = [
+    "Claude": ["\"usage\""],
+    "Codex": ["session_meta", "token_usage_record", "call_id", "task_started", "task_complete", "turn_aborted"],
+    "Gemini": ["\"id\""],
+].mapValues { $0.map { Data($0.utf8) } }
+private let claudeKeys = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+
+/// One log line: token usage and whether a tool call is waiting. Each agent logs differently.
+func parseLog(_ tool: String, _ line: Data, into s: inout LogState) {
+    guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+    let ts = parseDate(o["timestamp"] as? String)
+    switch tool {
+    case "Claude":
+        guard let msg = o["message"] as? [String: Any], let u = msg["usage"] as? [String: Any], let ts else { return }
+        s.entries.append(.init(id: msg["id"] as? String, ts: ts, n: claudeKeys.reduce(0) { $0 + ((u[$1] as? Int) ?? 0) },
+                               model: (msg["model"] as? String).flatMap { $0.hasPrefix("<") ? nil : $0 }, tool: tool))
+    case "Codex":   // ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl. Tool calls are logged before approval, outputs after.
+        let p = o["payload"] as? [String: Any] ?? [:]
+        switch (o["type"] as? String ?? "", p["type"] as? String ?? "") {
+        case ("session_meta", _): s.cwd = p["cwd"] as? String
+        case ("token_usage_record", _):   // one per response; token_count events repeat, so they're not summed
+            if let u = p["usage"] as? [String: Any], let n = u["total_tokens"] as? Int, let ts {
+                s.entries.append(.init(id: p["response_id"] as? String, ts: ts, n: n, model: p["model"] as? String, tool: tool))
+            }
+        case ("response_item", "function_call"), ("response_item", "custom_tool_call"), ("response_item", "local_shell_call"):
+            if let id = p["call_id"] as? String { s.open.insert(id) }
+        case ("response_item", let t) where t.hasSuffix("_output"): if let id = p["call_id"] as? String { s.open.remove(id) }
+        case ("event_msg", "task_started"), ("event_msg", "task_complete"), ("event_msg", "turn_aborted"): s.open = []
+        default: break
+        }
+    case "Gemini":   // ~/.gemini/tmp/<project>/chats/session-*.jsonl. A message is re-appended whole on every update.
+        guard let id = o["id"] as? String, let type = o["type"] as? String else { return }
+        if type == "gemini", let t = o["tokens"] as? [String: Any], let n = t["total"] as? Int, let ts {
+            s.entries.append(.init(id: id, ts: ts, n: n, model: o["model"] as? String, tool: tool))
+        }
+        // tool calls are written as "scheduled" before approval, then rewritten as success / error / cancelled
+        s.open = (o["toolCalls"] as? [[String: Any]] ?? []).contains { $0["status"] as? String == "scheduled" } ? [id] : []
+    default: break
+    }
+}
+
+/// Reads what's new in a log (complete lines only; a half-written one is read next time).
+@discardableResult func tail(_ url: URL, _ tool: String, size: UInt64) -> LogState {
+    var s = logs[url] ?? LogState()
+    if size < s.offset { s = LogState() }   // truncated/rewritten: start over
+    if size > s.offset, let h = try? FileHandle(forReadingFrom: url) {
+        try? h.seek(toOffset: s.offset)
+        let data = (try? h.readToEnd()) ?? Data(); try? h.close()
+        if let nl = data.lastIndex(of: 10) {
+            s.offset += UInt64(nl - data.startIndex + 1)
+            let marks = logMarks[tool] ?? []
+            for line in data[..<nl].split(separator: 10) where marks.contains(where: { line.range(of: $0) != nil }) {
+                parseLog(tool, Data(line), into: &s)
             }
         }
-        tokenCache[url] = c
     }
-    tokenCache = tokenCache.filter { live.contains($0.key) }   // forget deleted / >30d files
+    logs[url] = s
+    return s
+}
 
-    var seen = Set<String>(), today = 0, month = 0, byModel: [String: Int] = [:]
-    for (_, c) in tokenCache {
-        for e in c.entries where e.ts > cutoff {
-            if let id = e.id, !seen.insert(id).inserted { continue } // streamed msgs repeat
-            month += e.n
-            if let m = e.model { byModel[m, default: 0] += e.n }
-            if e.ts >= dayStart { today += e.n }
+func fileInfo(_ url: URL) -> (mod: Date, size: UInt64)? {
+    guard let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+          let mod = v.contentModificationDate, let size = v.fileSize else { return nil }
+    return (mod, UInt64(size))
+}
+
+let openCodeDB = home.appendingPathComponent(".local/share/opencode/opencode.db")
+/// OpenCode keeps its sessions in SQLite: read-only queries through the system sqlite3.
+func openCodeQuery(_ sql: String) -> [[String: Any]] {
+    guard FileManager.default.fileExists(atPath: openCodeDB.path) else { return [] }
+    let out = sh("/usr/bin/sqlite3", ["-json", "file:\(openCodeDB.path)?mode=ro", sql])
+    return (try? JSONSerialization.jsonObject(with: out) as? [[String: Any]]) ?? []
+}
+
+/// Tokens over 30 days from every agent that logs them locally: Claude Code, Codex, Gemini CLI and OpenCode.
+/// ponytail: Codex rollouts older than 7 days are zstd-compressed (.jsonl.zst) and skipped, so its 30-day total is really ~7 days.
+func scanTokens() -> TokenStats {
+    let cutoff = Date().addingTimeInterval(-30 * 86400), dayStart = Calendar.current.startOfDay(for: Date())
+    var live = Set<URL>(), all: [TokenEntry] = []
+    for (tool, root) in tokenSources {
+        for case let url as URL in FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) ?? .init()
+        where url.pathExtension == "jsonl" && (tool != "Gemini" || url.path.contains("/chats/")) {
+            guard let f = fileInfo(url), f.mod > cutoff else { continue }
+            live.insert(url)
+            all += tail(url, tool, size: f.size).entries
         }
     }
-    return (today, month, byModel.max { $0.value < $1.value }?.key ?? "–")
+    logs = logs.filter { live.contains($0.key) }   // forget deleted / >30d files
+    let ms = Int(cutoff.timeIntervalSince1970 * 1000)
+    for r in openCodeQuery("select id, time_created t, json_extract(data,'$.tokens.total') n, json_extract(data,'$.modelID') model from message where time_created > \(ms) and json_extract(data,'$.role') = 'assistant'") {
+        guard let n = r["n"] as? Int, let t = r["t"] as? Double else { continue }
+        all.append(.init(id: r["id"] as? String, ts: Date(timeIntervalSince1970: t / 1000), n: n, model: r["model"] as? String, tool: "OpenCode"))
+    }
+
+    // the same message can be logged more than once (streaming, Gemini rewrites): the last copy wins
+    var byID: [String: TokenEntry] = [:], st = TokenStats(), byModel: [String: Int] = [:]
+    for e in all where e.ts > cutoff {
+        if let id = e.id { byID[e.tool + id] = e } else { count(e) }
+    }
+    byID.values.forEach(count)
+    func count(_ e: TokenEntry) {
+        st.month += e.n; st.byTool[e.tool, default: 0] += e.n
+        if let m = e.model { byModel[m, default: 0] += e.n }
+        if e.ts >= dayStart { st.today += e.n }
+    }
+    st.top = byModel.max { $0.value < $1.value }?.key ?? "–"
+    return st
+}
+
+// MARK: - Waiting on you (agents other than Claude Code, which reports it itself)
+
+/// Whether the agent's current turn has a tool call that hasn't run: read from its own session log.
+/// Only asked while the agent is quiet, so an open call means a permission prompt (or a tool that is silently waiting).
+func turnOpen(_ tool: String, cwd: String?) -> Bool {
+    guard let cwd else { return false }
+    switch tool {
+    case "Codex":   // rollouts are filed by start date: today's and yesterday's folders, plus any already seen
+        let root = tokenSources[1].1, f = DateFormatter(); f.dateFormat = "yyyy/MM/dd"
+        let dirs = [Date(), Date(timeIntervalSinceNow: -86400)].map { root.appendingPathComponent(f.string(from: $0)) }
+        let files = Set(dirs.flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
+            .filter { $0.pathExtension == "jsonl" } + logs.keys.filter { $0.path.hasPrefix(root.path) })
+        return newestLog(files, tool) { $0.cwd == cwd }.map { !$0.open.isEmpty } ?? false
+    case "Gemini":   // ~/.gemini/projects.json maps a project folder to its folder under ~/.gemini/tmp
+        guard let d = try? Data(contentsOf: home.appendingPathComponent(".gemini/projects.json")),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let projects = j["projects"] as? [String: String],
+              let slug = projects.filter({ cwd == $0.key || cwd.hasPrefix($0.key + "/") }).max(by: { $0.key.count < $1.key.count })?.value
+        else { return false }
+        let chats = tokenSources[2].1.appendingPathComponent(slug).appendingPathComponent("chats")
+        let files = ((try? FileManager.default.contentsOfDirectory(at: chats, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension == "jsonl" }
+        return newestLog(files, tool) { _ in true }.map { !$0.open.isEmpty } ?? false
+    case "OpenCode": return openCodeOpen(cwd)
+    default: return false
+    }
+}
+
+func newestLog(_ files: some Sequence<URL>, _ tool: String, where ok: (LogState) -> Bool) -> LogState? {
+    files.compactMap { u in fileInfo(u).flatMap { f in Optional((f.mod, tail(u, tool, size: f.size))) } }
+        .filter { ok($0.1) }.max { $0.0 < $1.0 }?.1
+}
+
+/// OpenCode: an assistant message with no completion time is a turn still going. Re-queried only when the database changes.
+private var openCodeTurns: (mod: Date, open: [String: Bool]) = (.distantPast, [:])
+func openCodeOpen(_ cwd: String) -> Bool {
+    let mod = [openCodeDB.path, openCodeDB.path + "-wal"].compactMap { fileInfo(URL(fileURLWithPath: $0))?.mod }.max() ?? .distantPast
+    if mod != openCodeTurns.mod {
+        let since = Int(Date().addingTimeInterval(-86400).timeIntervalSince1970 * 1000)
+        let rows = openCodeQuery("select s.directory d, json_extract(m.data,'$.time.completed') is null o, max(m.time_created) from message m join session s on s.id = m.session_id where m.time_created > \(since) and json_extract(m.data,'$.role') = 'assistant' group by s.directory")
+        openCodeTurns = (mod, Dictionary(rows.compactMap { r in (r["d"] as? String).map { ($0, (r["o"] as? Int) == 1) } }, uniquingKeysWith: { $1 }))
+    }
+    return openCodeTurns.open[cwd] ?? false
+}
+
+/// Any agent with a hook can say it's waiting: the hook runs `mkdir -p ~/.nook/waiting && touch ~/.nook/waiting/$PPID`.
+/// $PPID is the agent (or a process under it). The mark is cleared once the agent works again.
+let waitMarks = home.appendingPathComponent(".nook/waiting")
+
+func parentPID(_ pid: pid_t) -> pid_t? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+    return pid_t(info.pbi_ppid)
+}
+
+func childPIDs(_ pid: pid_t) -> [pid_t] {
+    var buf = [pid_t](repeating: 0, count: 128)
+    let n = proc_listchildpids(pid, &buf, Int32(buf.count * MemoryLayout<pid_t>.size))
+    return Array(buf.prefix(max(0, Int(n))))
 }
 
 // MARK: - Music (Spotify / Music via AppleScript: MediaRemote reads are blocked for third-party apps since macOS 15.4)
@@ -451,8 +591,10 @@ private var lastCPU: [pid_t: (cpu: Double, at: Date)] = [:]   // only touched on
 /// after that a scan is a pid list and a lookup (re-checking argv of every node process cost ~4% CPU).
 private var known: [pid_t: (name: String, tool: String?)] = [:]
 
-/// Working = the agent used more than 1% CPU since the last look: streaming, running tools, drawing its spinner.
-/// ponytail: a CPU heuristic, so a permission prompt reads as idle; only Claude Code reports "needs you".
+/// Working = the agent, or a command it started, used more than 1% CPU since the last look: streaming, running tools,
+/// drawing its spinner. Needs you = quiet, with a tool call its log says hasn't run yet (Codex, Gemini, OpenCode),
+/// or a hook said so (any agent, see `waitMarks`).
+/// ponytail: CPU heuristic; a tool that waits silently (e.g. on the network) also reads as "needs you".
 func scanOtherAgents() -> [AgentSession] {
     let n = proc_listallpids(nil, 0)
     guard n > 0 else { return [] }
@@ -467,12 +609,28 @@ func scanOtherAgents() -> [AgentSession] {
             tool = matchAgent(name: name, args: interpreters.contains(name) ? procArgs(pid) : "")
         }
         stillKnown[pid] = (name, tool)
-        guard let tool, let cpu = procCPU(pid) else { continue }
-        seen[pid] = (cpu, now)
-        let busy = lastCPU[pid].map { (cpu - $0.cpu) / max(0.5, now.timeIntervalSince($0.at)) > 0.01 } ?? false
-        found.append(AgentSession(pid: pid, cwd: procCwd(pid), status: busy ? "busy" : "idle", tool: tool))
+        guard let tool, procCPU(pid) != nil else { continue }
+        /// More than 1% CPU since the last look (nothing to compare with the first time a process is seen).
+        func used(_ p: pid_t) -> Bool {
+            guard let cpu = procCPU(p) else { return false }
+            seen[p] = (cpu, now)
+            return lastCPU[p].map { (cpu - $0.cpu) / max(0.5, now.timeIntervalSince($0.at)) > 0.01 } ?? false
+        }
+        let busy = [used(pid)] + childPIDs(pid).map(used)   // no short-circuit: every child's CPU is recorded
+        let cwd = procCwd(pid)
+        found.append(AgentSession(pid: pid, cwd: cwd, status: busy.contains(true) ? "busy" : turnOpen(tool, cwd: cwd) ? "waiting" : "idle", tool: tool))
     }
     lastCPU = seen; known = stillKnown
+    // hook marks: the mark's pid is the agent or runs under it
+    for url in (try? FileManager.default.contentsOfDirectory(at: waitMarks, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
+        guard let mark = pid_t(url.lastPathComponent), let at = fileInfo(url)?.mod else { continue }
+        var p: pid_t? = mark, hops = 0
+        while let q = p, q > 1, hops < 6, !found.contains(where: { $0.pid == q }) { p = parentPID(q); hops += 1 }
+        guard let i = found.firstIndex(where: { $0.pid == p }) else { try? FileManager.default.removeItem(at: url); continue }   // agent gone
+        // working again, well after the mark (it may still draw its prompt right after the hook): the wait is over
+        if found[i].status == "busy" && now.timeIntervalSince(at) > 6 { try? FileManager.default.removeItem(at: url) }
+        else { found[i].status = "waiting" }
+    }
     return found
 }
 
@@ -483,6 +641,11 @@ func matchAgent(name: String, args: String) -> String? {
 
 func sortAgents(_ a: [AgentSession]) -> [AgentSession] {
     a.sorted { ($0.state.rawValue, -($0.statusUpdatedAt ?? 0)) < ($1.state.rawValue, -($1.statusUpdatedAt ?? 0)) }
+}
+
+/// "anthropic/claude-sonnet-4.6" → "sonnet-4.6": the provider and the "claude-" prefix don't fit the card.
+func modelName(_ m: String) -> String {
+    String(m.split(separator: "/").last ?? "–").replacingOccurrences(of: "claude-", with: "")
 }
 
 // MARK: - Model
@@ -523,7 +686,7 @@ final class Model: ObservableObject {
     }
     @Published var limits: Usage? = UserDefaults.standard.data(forKey: "limits").flatMap { try? JSONDecoder().decode(Usage.self, from: $0) }
     var lastLimitsFetch = Date.distantPast
-    @Published var tokens = (today: 0, month: 0, top: "–")
+    @Published var tokens = TokenStats()
     @Published var toReview: [PR] = []
     @Published var mine: [PR] = []   // authored by me or assigned to me
     @Published var expanded = false { didSet { if expanded != oldValue { refreshVisible() } } }
@@ -848,6 +1011,24 @@ enum Dot {
     static let compact: CGFloat = 3.5, compactGap: CGFloat = 2   // every 3×3 square in the closed notch
     static let off = 0.18                                        // an unlit dot stays visible, like an LED matrix
     static func shape(_ r: CGRect) -> Path { Path(roundedRect: r, cornerRadius: r.width * 0.3) }
+}
+
+/// A line of dots split between the AIs, by each one's share of the 30-day tokens, in its colour.
+struct ShareDots: View {
+    let share: [String: Int]
+    var body: some View {
+        let total = Double(max(1, share.values.reduce(0, +)))
+        let parts = share.sorted { $0.value > $1.value }
+        return Canvas { ctx, size in   // as many dots as fit, each AI getting its share of them (at least one)
+            let d = Dot.compact, gap: CGFloat = 2, n = Int((size.width + gap) / (d + gap))
+            var colors = parts.flatMap { Array(repeating: agentColors[$0.key] ?? .white, count: max(1, Int((Double($0.value) / total * Double(n)).rounded()))) }
+            colors = Array((colors + Array(repeating: colors.last ?? .white, count: n)).prefix(n))
+            for (i, c) in colors.enumerated() { ctx.fill(Dot.shape(CGRect(x: CGFloat(i) * (d + gap), y: 0, width: d, height: d)), with: .color(c)) }
+        }
+        .frame(height: Dot.compact)
+        .help(parts.map { "\($0.key) \(short($0.value))" }.joined(separator: " · "))
+        .accessibilityElement().accessibilityLabel(parts.map { "\($0.key) \(short($0.value)) tokens" }.joined(separator: ", "))
+    }
 }
 
 /// Numbers drawn in a 5×7 dot-matrix font (timer, pomodoro, stopwatch).
@@ -1730,7 +1911,7 @@ struct NotchView: View {
                         Stat(label: "IDLE", value: "\(m.idle)")
                     }
                     .padding(.bottom, 4)
-                    if m.sessions.isEmpty { Text("No Claude Code sessions open").foregroundStyle(Tone.dim) }
+                    if m.sessions.isEmpty { Text("No agents open").foregroundStyle(Tone.dim) }
                     ForEach(m.sessions.prefix(4)) { s in
                         HStack(spacing: 8) {
                             DotGrid(mode: s.mode, color: s.color, n: 2, dot: 3, gap: 1.5)
@@ -1762,8 +1943,9 @@ struct NotchView: View {
                         HStack {
                             Stat(label: "TODAY", value: short(m.tokens.today))
                             Stat(label: "30 DAYS", value: short(m.tokens.month))
-                            Stat(label: "TOP MODEL", value: m.tokens.top.replacingOccurrences(of: "claude-", with: ""))
+                            Stat(label: "TOP MODEL", value: modelName(m.tokens.top))
                         }
+                        if m.tokens.byTool.count > 1 { ShareDots(share: m.tokens.byTool) }
                     }
                     .frame(height: 84)
                 }
@@ -1889,6 +2071,20 @@ if CommandLine.arguments.dropFirst().first == "--selftest" { MainActor.assumeIso
     check(m.working == 1 && m.idle == 1 && m.waiting == 0, "agent counts")
     m.sessions = []
     check(m.agentDots(3).allSatisfy { $0.mode == .off }, "agentDots empty")
+    // session logs: tokens and "a tool call hasn't run yet"
+    func feed(_ tool: String, _ lines: [String]) -> LogState { var st = LogState(); lines.forEach { parseLog(tool, Data($0.utf8), into: &st) }; return st }
+    var cx = feed("Codex", [#"{"timestamp":"2026-12-09T10:00:00.000Z","type":"session_meta","payload":{"id":"x","cwd":"/p"}}"#,
+                            #"{"timestamp":"2026-12-09T10:00:01.000Z","type":"token_usage_record","payload":{"response_id":"r1","model":"gpt-5","usage":{"total_tokens":12400}}}"#,
+                            #"{"timestamp":"2026-12-09T10:00:02.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1"}}"#])
+    check(cx.cwd == "/p" && cx.entries.first?.n == 12400 && cx.entries.first?.model == "gpt-5", "codex tokens + cwd")
+    check(cx.open == ["c1"], "codex call pending")
+    parseLog("Codex", Data(#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1"}}"#.utf8), into: &cx)
+    check(cx.open.isEmpty, "codex call answered")
+    let gm = feed("Gemini", [#"{"sessionId":"s","projectHash":"h"}"#,
+                             #"{"id":"m1","timestamp":"2026-12-09T10:00:00.000Z","type":"gemini","model":"gemini-2.5-pro","tokens":{"total":8420},"toolCalls":[{"status":"scheduled"}]}"#])
+    check(gm.entries.first?.n == 8420 && gm.open == ["m1"], "gemini tokens + scheduled call")
+    check(feed("Gemini", [#"{"id":"m1","type":"gemini","toolCalls":[{"status":"success"}]}"#]).open.isEmpty, "gemini call done")
+    check(modelName("anthropic/claude-sonnet-4.6") == "sonnet-4.6" && modelName("gpt-5") == "gpt-5", "modelName")
     // album accent: grey covers fall back to white
     let grey = NSImage(size: .init(width: 8, height: 8), flipped: false) { NSColor.gray.setFill(); $0.fill(); return true }
     check(accentColor(grey) == .white, "grey accent → white")
@@ -1908,13 +2104,13 @@ if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "--snapshot" { M
     for i in m.toReview.indices { m.toReview[i].additions = 42 * (i + 1); m.toReview[i].deletions = 7 }   // fake diff sizes
     for i in m.mine.indices { m.mine[i].additions = 12; m.mine[i].deletions = 3 * (i + 1) }
     m.mine[0].commits = ci("FAILURE"); m.mine[1].commits = ci("PENDING"); m.mine[2].commits = ci("SUCCESS")
-    m.sessions = sortAgents([AgentSession(pid: 1, cwd: "/x/web-app", status: "waiting", statusUpdatedAt: Date().timeIntervalSince1970 * 1000),
+    m.sessions = sortAgents([AgentSession(pid: 1, cwd: "/x/web-app", status: "waiting", statusUpdatedAt: Date().timeIntervalSince1970 * 1000, tool: "Codex"),
                   AgentSession(pid: 2, cwd: "/x/nook", status: "busy"),
                   AgentSession(pid: 3, cwd: "/x/design-system", status: "idle", statusUpdatedAt: (Date().timeIntervalSince1970 - 720) * 1000),
                   AgentSession(pid: 4, cwd: "/x/flos-professional", status: "busy", tool: "Gemini"),
                   AgentSession(pid: 5, cwd: "/x/flos-professional", status: "idle", statusUpdatedAt: (Date().timeIntervalSince1970 - 7200) * 1000)])
     m.pomo = 14 * 60 + 7; m.length = 25 * 60; m.running = true; m.minutes = 25
-    m.tokens = (today: 42_000_000, month: 1_200_000_000, top: "claude-opus-5-5")
+    m.tokens = TokenStats(today: 42_000_000, month: 1_200_000_000, top: "claude-opus-5-5", byTool: ["Claude": 1_000_000_000, "Codex": 150_000_000, "Gemini": 50_000_000])
     let reset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600 + 7 * 60))
     m.limits = try? JSONDecoder().decode(Usage.self, from: Data(#"{"five_hour":{"utilization":3,"resets_at":"\#(reset)"},"seven_day":{"utilization":41}}"#.utf8))
     let fill = {

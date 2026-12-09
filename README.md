@@ -59,17 +59,23 @@ When a focus session ends, Nook opens the notch and chimes until you dismiss it.
 
 ### Supported agents
 
-| Agent | Dot | Detected by | States |
-|---|---|---|---|
-| [Claude Code](https://claude.com/claude-code) | 🟠 orange | its session records in `~/.claude/sessions` | working, needs you, idle |
-| [Codex CLI](https://github.com/openai/codex) | ⚪ white | the `codex` process | working, idle |
-| [Gemini CLI](https://github.com/google-gemini/gemini-cli) | 🔵 blue | the `gemini` process | working, idle |
-| [GitHub Copilot CLI](https://github.com/github/copilot-cli) | 🟣 purple | the `copilot` process | working, idle |
-| [Cursor CLI](https://cursor.com/cli) | 🩵 cyan | the `cursor-agent` process | working, idle |
-| [OpenCode](https://opencode.ai) | 🟡 yellow | the `opencode` process | working, idle |
-| [Aider](https://aider.chat) | 🟢 green | the `aider` process | working, idle |
+| Agent | Dot | Detected by | Needs you | Tokens |
+|---|---|---|---|---|
+| [Claude Code](https://claude.com/claude-code) | 🟠 orange | its session records in `~/.claude/sessions` | ✓ reported by Claude Code | ✓ `~/.claude/projects` |
+| [Codex CLI](https://github.com/openai/codex) | ⚪ white | the `codex` process | ✓ from its session log | ✓ `~/.codex/sessions` |
+| [Gemini CLI](https://github.com/google-gemini/gemini-cli) | 🔵 blue | the `gemini` process | ✓ from its session log | ✓ `~/.gemini/tmp` |
+| [OpenCode](https://opencode.ai) | 🟡 yellow | the `opencode` process | ✓ from its database | ✓ `~/.local/share/opencode` |
+| [GitHub Copilot CLI](https://github.com/github/copilot-cli) | 🟣 purple | the `copilot` process | with a [hook](#needs-you-for-copilot-aider-and-other-agents) | – |
+| [Aider](https://aider.chat) | 🟢 green | the `aider` process | with a [hook](#needs-you-for-copilot-aider-and-other-agents) | – |
+| [Cursor CLI](https://cursor.com/cli) | 🩵 cyan | the `cursor-agent` process | – | – |
 
-Only Claude Code tells Nook when it's waiting for you. For the others, Nook looks at CPU: an agent that used more than 1% since the last check is working, otherwise it's idle (so one waiting on a permission reads as idle). Nook only checks process names and arguments. It never reads what the agents are doing.
+**Working or idle.** Nook looks at CPU for every agent except Claude Code: an agent that used more than 1% since the last check, itself or through a command it started (tests, builds), is working. Otherwise it's idle.
+
+**Needs you.** Claude Code tells Nook directly. For the others, Nook marks an agent as needing you when it's quiet but its own session log shows a tool call that hasn't run yet. Codex and Gemini write a tool call to their log before asking you to approve it, and only write the result after it runs. OpenCode keeps a turn open in its database until it finishes. Agents that log nothing useful can tell Nook through a hook ([below](#needs-you-for-copilot-aider-and-other-agents)). Cursor CLI has no hook for permission prompts, so it shows working or idle only.
+
+**Tokens.** Claude Code, Codex, Gemini CLI and OpenCode all keep per-request token counts on your Mac. Nook adds them up. Copilot CLI, Cursor CLI and Aider don't keep any, so their usage isn't counted.
+
+Nook reads only process names, arguments and these local logs, and only for state and token counts. It never sends any of it anywhere.
 
 ## What's inside
 
@@ -81,7 +87,7 @@ Hover the notch to open it, then pick a tab. Move the pointer away to close it. 
     <td width="50%"><img src="docs/github.png" alt="Pull requests tab"></td>
   </tr>
   <tr>
-    <td><b>✦ Agents</b><br>Every open agent by folder, tagged with its AI, sorted so the one that needs you comes first. Session (5 h) and weekly limits with time to reset. Tokens used today and over 30 days, and your top model.</td>
+    <td><b>✦ Agents</b><br>Every open agent by folder, tagged with its AI, sorted so the one that needs you comes first. Session (5 h) and weekly Claude limits with time to reset. Tokens used today and over 30 days across Claude Code, Codex, Gemini and OpenCode, your top model, and a line of dots showing each AI's share (hover it for the numbers).</td>
     <td><b>Pull requests</b><br>Cards for <i>To review</i> and <i>Yours</i>, with diff size and CI (✓ passing, ◌ running, ✕ failing, with an outline). On a PR to review, <b>✦ Review</b> opens Claude Code with <code>/ponytail:ponytail-review</code> on it, and <b>✓</b> approves it with two clicks.</td>
   </tr>
   <tr>
@@ -108,7 +114,21 @@ Hover the notch to open it, then pick a tab. Move the pointer away to close it. 
 
 ## Install
 
-**Requirements:** macOS 15 or later, and Xcode Command Line Tools (`xcode-select --install`).
+**Requirements:** macOS 15 or later.
+
+### Download
+
+1. Download **[Nook.dmg](https://github.com/Met96/nook/releases/latest/download/Nook.dmg)** from the [latest release](https://github.com/Met96/nook/releases/latest).
+2. Open it and drag **Nook** onto **Applications**.
+3. Nook isn't notarized by Apple, so the first launch is blocked. Open **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to Nook. You only do this once. Or run:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/Nook.app
+   ```
+
+### Build from source
+
+Needs Xcode Command Line Tools (`xcode-select --install`).
 
 ```sh
 git clone https://github.com/Met96/nook.git
@@ -144,6 +164,24 @@ gh auth login
 
 Without `gh`, the Pull requests tab just stays empty.
 
+### Other agents' tokens: nothing to set up
+
+Codex, Gemini CLI and OpenCode tokens are read from their own logs on your Mac, with no API keys and no logins. If you've used one of them in the last 30 days, its tokens show up in the Tokens card.
+
+### Needs you for Copilot, Aider and other agents
+
+Codex, Gemini CLI and OpenCode need no setup. Any other agent that can run a command when it's waiting for you can tell Nook with this one line:
+
+```sh
+mkdir -p ~/.nook/waiting && touch ~/.nook/waiting/$PPID
+```
+
+`$PPID` is the agent that ran the hook. Nook shows it as **Needs you** until it starts working again, then removes the file.
+
+- **GitHub Copilot CLI:** add the line as a command hook on its `notification` event, filtered to `permission_prompt`. Hooks go in `~/.copilot/hooks` or `.github/hooks`.
+- **Aider:** start it with `aider --notifications --notifications-command 'mkdir -p ~/.nook/waiting && touch ~/.nook/waiting/$PPID'`. Aider runs this whenever it waits for your input, so it shows **Needs you** at the end of every turn as well as at confirmations.
+- **Any agent:** if its hook can run a shell command when it asks for permission, use the line above.
+
 ### Permissions you'll see
 
 | Prompt | Why | Required |
@@ -160,7 +198,8 @@ Closed, Nook uses about **0.2% CPU**, even while agents are thinking and music i
 
 - **Animations run in the window server.** The dots and the equalizer are Core Animation layers, so macOS animates them while Nook itself stays asleep.
 - **Only the open tab refreshes.** System stats, the player and Downloads update only while their tab is on screen. When the notch is closed, Nook only checks every 5 s whether music is playing, and only if Spotify or Music is open.
-- **Token stats are incremental.** Claude Code logs only grow, so Nook reads just the new lines. The first scan after launch reads 30 days once, which is a short spike.
+- **Token stats are incremental.** Claude Code, Codex and Gemini logs only grow, so Nook reads just the new lines. The first scan after launch reads 30 days once, which is a short spike. OpenCode is one read-only SQLite query a minute.
+- **Needs you is checked only when it can change.** Nook opens another agent's log only while that agent is quiet, and re-queries OpenCode only when its database file changes.
 - **Other agents are checked once.** A process's name never changes, so Nook only identifies each new process once; after that a check is a list of PIDs.
 - **Few wake-ups.** Agents every 3 s, PRs and limits every 5 min, with timer slack so macOS can batch them.
 
@@ -172,11 +211,13 @@ Everything runs on your Mac. Nook makes exactly three kinds of network calls:
 - GitHub, through your `gh` CLI: your open PRs, and approvals you click
 - Spotify's image server: artwork for the track playing in Spotify
 
-No analytics, no servers, no accounts.
+Other agents' logs (Codex, Gemini, OpenCode) are read locally, and only for token counts and whether a tool call is pending. No analytics, no servers, no accounts.
 
 ## Good to know
 
 - **Limits use an undocumented endpoint** (the one Claude Code's `/usage` uses). If Anthropic changes it, limits show `–` until Nook is updated. Everything else keeps working.
+- **Other agents' logs are undocumented too.** If Codex, Gemini or OpenCode change their format, their tokens read 0 and their agents show working or idle only, until Nook is updated. Codex compresses logs older than 7 days, and Nook skips those, so the Codex part of the 30-day total really covers 7 days. Older Codex versions without `token_usage_record` lines aren't counted.
+- **Needs you is a best guess for other agents.** A tool that runs quietly, such as a command waiting on the network, looks the same as a permission prompt. Claude Code's state is exact.
 - **Claude Code states come from Claude Code itself.** It records each running session's status (`busy`, `waiting`, `idle`) in `~/.claude/sessions/`. That file is undocumented too; if it changes, agents read 0 until Nook is updated.
 - **Now Playing covers Spotify and Apple Music only.** Since macOS 15.4, apps can't read what a browser is playing. Pausing YouTube when focus ends still works through macOS's private MediaRemote framework, when Apple allows it.
 - **No notch?** Nook sits at the top center of your main screen instead.
@@ -189,13 +230,15 @@ Everything is in one file, `main.swift`. Run `make hooks` once after cloning, th
 |---|---|
 | `make install` | Build, install to `/Applications` and launch (same as `./build.sh`) |
 | `make build` | Build `build/Nook.app` only |
-| `make test` | Compile and run the self-test (`Nook --selftest`): formatting, dot font, agent matching and sorting, album colour |
+| `make test` | Compile and run the self-test (`Nook --selftest`): formatting, dot font, agent matching and sorting, Codex and Gemini log parsing, album colour |
 | `make precommit` | The self-test plus a scan of staged changes for API keys and tokens |
 | `make snapshot` | Render every tab with sample data into `docs/` |
 | `make hooks` | Run `precommit` on every commit and build + test on every push |
+| `make dmg` | Build `build/Nook.dmg`, the drag-to-Applications installer |
+| `make release` | Tag `v$(VERSION)`, push the tag and publish `Nook.dmg` as a GitHub release (needs `gh`) |
 | `make version V=2.1.0` | Set the version |
 
-**Versioning:** the version lives in `VERSION` ([semver](https://semver.org)) and goes into the app's Info.plist at build time; the build number is the commit count. Hover the power button to see which version you're running. To release: `make version V=x.y.z`, commit, then `git tag vx.y.z && git push --tags`.
+**Versioning:** the version lives in `VERSION` ([semver](https://semver.org)) and goes into the app's Info.plist at build time; the build number is the commit count. Hover the power button to see which version you're running. To release: `make version V=x.y.z`, commit, then `make release`. It builds the DMG, tags and pushes `vx.y.z`, and attaches `Nook.dmg` to a GitHub release, which is where the [Download](#download) link points.
 
 To change the icon, edit `icon.swift`, delete `AppIcon.icns` and rebuild.
 
