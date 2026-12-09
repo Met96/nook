@@ -34,7 +34,9 @@ dmg:        ## build build/Nook.dmg, the drag-to-Applications installer
 	  || hdiutil create -volname Nook -srcfolder build/dmg -ov -format UDZO build/Nook.dmg
 	@echo "✓ build/Nook.dmg"
 
-release: dmg ## tag v$(VERSION), push the tag and publish build/Nook.dmg as a GitHub release
+release:    ## tag v$(VERSION), push the tag and publish build/Nook.dmg as a GitHub release
 	@git diff --quiet HEAD || (echo "✕ commit your changes first" && false)
 	git tag v$$(cat VERSION) && git push origin v$$(cat VERSION)
+	@# the DMG comes after the push: the pre-push hook rebuilds, which wipes build/
+	$(MAKE) dmg
 	gh release create v$$(cat VERSION) build/Nook.dmg --title "Nook $$(cat VERSION)" --generate-notes
